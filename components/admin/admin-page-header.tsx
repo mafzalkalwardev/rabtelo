@@ -1,0 +1,1 @@
+export { PageHeader, PageHeader as AdminPageHeader } from "../ui/page-header";

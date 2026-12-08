@@ -1,0 +1,9 @@
+Rabtelo is a calling desk and customer workspace for Pakistani ecommerce teams.
+
+It gives administrators tools to provision agent accounts, configure GSM SIM lines and the phone connection, and review call and customer records. Agents use the calling desk to work with live call state, customer context, outcomes, and follow-up notes.
+
+Asterisk owns SIP signaling and media. Real call behavior depends on a compatible gateway or handset and the deployment's private network configuration. Rabtelo's code and hardware acceptance status are described in the repository README and docs/CALL_RELIABILITY_PLAN.md.
+
+The source repository is https://github.com/mafzalkalwardev/rabtelo. Rabtelo currently has no public production hostname configured.
+
+Routes: /, /login, /desk, /customers, /history, /admin/overview, /admin/agents, /admin/sim-lines, /admin/connection, /admin/setup-guide, /admin/reports, /admin/call-history, /admin/customers.

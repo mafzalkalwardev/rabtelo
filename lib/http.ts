@@ -1,0 +1,290 @@
+import { clearCookie, sessionCookie, tokenFromRequest } from "./auth";
+import { HttpError, getRuntime } from "./runtime";
+import type { UserRow } from "./schema";
+
+export async function dispatch(request: Request, slug: string[]): Promise<Response> {
+  const runtime = getRuntime();
+  try {
+    const path = slug.join("/");
+    const method = request.method;
+    if (path === "health" && method === "GET") return json(runtime.health());
+    if (path === "login" && method === "POST") {
+      const body = await readJson(request);
+      const result = runtime.login(str(body, "username"), str(body, "password"));
+      return json({ user: result.user }, 200, { "Set-Cookie": sessionCookie(result.token) });
+    }
+    if (path === "logout" && method === "POST") return json({ ok: true }, 200, { "Set-Cookie": clearCookie() });
+
+    const user = runtime.userFromToken(tokenFromRequest(request));
+    if (!user) throw new HttpError(401, "unauthorized", "Sign in again.");
+
+    if (path === "me" && method === "GET") return json({ user: runtime.present(user) });
+    if (path === "me/sip" && method === "GET") {
+      if (user.role !== "agent") throw new HttpError(403, "forbidden", "Only an agent registers a phone.");
+      return json({
+        username: user.sipUsername,
+        password: user.sipPassword,
+        wssUrl: wssUrl(request),
+        displayName: user.displayName,
+      });
+    }
+    if (path === "channels" && method === "GET") return json(runtime.snapshot());
+    if (path === "events" && method === "GET") return events(runtime, user);
+    if (path === "customers" && method === "GET") {
+      return json({ customers: runtime.listCustomers(new URL(request.url).searchParams.get("q") ?? "") });
+    }
+    if (path === "customers" && method === "POST") {
+      const body = await readJson(request);
+      return json(
+        {
+          customer: runtime.createCustomer({
+            name: str(body, "name"),
+            mobile: str(body, "mobile"),
+            city: str(body, "city"),
+            orderRef: str(body, "orderRef"),
+            notes: str(body, "notes"),
+            callId: num(body, "callId"),
+          }),
+        },
+        201,
+      );
+    }
+    if (path === "customers/lookup" && method === "GET") {
+      const number = new URL(request.url).searchParams.get("number") ?? "";
+      return json({ customer: runtime.lookupCustomer(number) });
+    }
+    const customerMatch = path.match(/^customers\/(\d+)$/);
+    if (customerMatch && method === "GET") {
+      const customer = runtime.lookupCustomer(
+        runtime.listCustomers("").find((item) => item.id === Number(customerMatch[1]))?.mobile ?? "",
+      );
+      if (!customer) throw new HttpError(404, "not_found", "That customer does not exist.");
+      return json({ customer, calls: runtime.listCalls(user, customer.id) });
+    }
+    if (customerMatch && method === "PATCH") {
+      const body = await readJson(request);
+      return json({
+        customer: runtime.updateCustomer(Number(customerMatch[1]), {
+          name: str(body, "name"),
+          city: str(body, "city"),
+          orderRef: str(body, "orderRef"),
+          notes: str(body, "notes"),
+          mobile: str(body, "mobile") || undefined,
+        }),
+      });
+    }
+    if (path === "calls" && method === "GET") {
+      const customerId = new URL(request.url).searchParams.get("customerId");
+      return json({ calls: runtime.listCalls(user, customerId ? Number(customerId) : undefined) });
+    }
+    if (path === "calls" && method === "POST") {
+      const body = await readJson(request);
+      const placed = await runtime.placeCall(user, {
+        number: str(body, "number") || undefined,
+        customerId: num(body, "customerId"),
+        confirmInternational: body.confirmInternational === true,
+      });
+      return json(placed, 201);
+    }
+    const callMatch = path.match(/^calls\/(\d+)$/);
+    if (callMatch && method === "PATCH") {
+      const body = await readJson(request);
+      return json({
+        call: await runtime.updateCall(user, Number(callMatch[1]), {
+          note: body.note === undefined ? undefined : str(body, "note"),
+          disposition: str(body, "disposition") || undefined,
+          end: body.end === true && body.confirm === true,
+          answer: body.answer === true,
+          customerId: num(body, "customerId"),
+        }),
+      });
+    }
+    if (path === "admin/agents" && method === "GET") {
+      requireAdmin(user);
+      return json({
+        agents: runtime.db
+          .select()
+          .from((await import("./schema")).users)
+          .all()
+          .filter((row) => row.role === "agent")
+          .map((row) => runtime.present(row)),
+      });
+    }
+    if (path === "admin/agents" && method === "POST") {
+      requireAdmin(user);
+      const body = await readJson(request);
+      return json(
+        {
+          agent: runtime.createAgent({
+            username: str(body, "username"),
+            displayName: str(body, "displayName") || str(body, "username"),
+            password: str(body, "password"),
+            simSlot: typeof body.simSlot === "number" ? body.simSlot : null,
+          }),
+        },
+        201,
+      );
+    }
+    if (path === "admin/lines" && method === "GET") {
+      requireAdmin(user);
+      return json(runtime.listLines());
+    }
+    if (path === "admin/stats" && method === "GET") {
+      requireAdmin(user);
+      return json(runtime.callStats());
+    }
+    const passwordMatch = path.match(/^admin\/agents\/(\d+)\/password$/);
+    if (passwordMatch && method === "POST") {
+      requireAdmin(user);
+      return json(runtime.resetAgentPassword(Number(passwordMatch[1])));
+    }
+    const agentMatch = path.match(/^admin\/agents\/(\d+)$/);
+    if (agentMatch && method === "PATCH") {
+      requireAdmin(user);
+      const body = await readJson(request);
+      const simSlot = body.simSlot === null ? null : typeof body.simSlot === "number" ? body.simSlot : NaN;
+      if (simSlot !== null && !Number.isInteger(simSlot)) throw new HttpError(400, "invalid", "Choose a SIM or clear the number.");
+      return json({ agent: runtime.assignSim(Number(agentMatch[1]), simSlot) });
+    }
+    if (agentMatch && method === "DELETE") {
+      requireAdmin(user);
+      runtime.deleteAgent(Number(agentMatch[1]));
+      return json({ ok: true });
+    }
+    if (path === "admin/sims" && method === "GET") {
+      requireAdmin(user);
+      return json({ channels: runtime.snapshot().channels });
+    }
+    if (path === "admin/sims" && method === "PUT") {
+      requireAdmin(user);
+      const body = await readJson(request);
+      if (!Array.isArray(body.sims)) throw new HttpError(400, "invalid", "Send all ten SIMs.");
+      const sims = body.sims.map((item) => {
+        if (!item || typeof item !== "object") throw new HttpError(400, "invalid", "Each SIM needs a slot.");
+        const row = item as Record<string, unknown>;
+        return {
+          slot: Number(row.slot),
+          e164: typeof row.e164 === "string" ? row.e164 : "",
+          dialPrefix: typeof row.dialPrefix === "string" ? row.dialPrefix : "",
+          isPrimary: row.isPrimary === true,
+        };
+      });
+      return json({ channels: runtime.saveSims(sims) });
+    }
+    if (path === "admin/gateway" && method === "GET") {
+      requireAdmin(user);
+      return json(runtime.gatewayStatus());
+    }
+    if (path === "admin/gateway" && method === "PUT") {
+      requireAdmin(user);
+      const body = await readJson(request);
+      return json(runtime.saveGateway({
+        host: str(body, "host"),
+        port: str(body, "port"),
+        username: str(body, "username"),
+        password: typeof body.password === "string" ? body.password : "",
+      }));
+    }
+    if (path === "admin/settings" && method === "PUT") {
+      requireAdmin(user);
+      const body = await readJson(request);
+      return json({ trunkMode: runtime.saveTrunkMode(str(body, "trunkMode")) });
+    }
+    if (path === "admin/simulate" && method === "POST") {
+      requireAdmin(user);
+      if (process.env.NODE_ENV === "production") throw new HttpError(404, "not_found", "That path does not exist.");
+      const body = await readJson(request);
+      const placed = await runtime.simulateInbound(Number(body.slot), str(body, "callerNumber"));
+      return json(placed, 201);
+    }
+    if (path === "admin/setup-downloads" && method === "GET") {
+      requireAdmin(user);
+      const { listSetupDownloads, setupDownloadMeta } = await import("./setup-downloads");
+      const [files, versions] = await Promise.all([listSetupDownloads(), setupDownloadMeta()]);
+      return json({ ...versions, files });
+    }
+    const setupDownloadMatch = path.match(/^admin\/setup-downloads\/([a-z0-9-]+)$/);
+    if (setupDownloadMatch && method === "GET") {
+      requireAdmin(user);
+      const { openSetupDownload } = await import("./setup-downloads");
+      const file = await openSetupDownload(setupDownloadMatch[1] ?? "");
+      if (!file) throw new HttpError(404, "not_found", "That download is not available. Run fetch-setup-downloads on the server.");
+      return new Response(new Uint8Array(file.stream), {
+        status: 200,
+        headers: {
+          "Content-Type": file.contentType,
+          "Content-Disposition": `attachment; filename="${file.filename}"`,
+          "Cache-Control": "private, no-store",
+        },
+      });
+    }
+    throw new HttpError(404, "not_found", "That path does not exist.");
+  } catch (error) {
+    if (error instanceof HttpError) return json({ error: error.code, message: error.message }, error.status);
+    console.error(error);
+    return json({ error: "server", message: "Something went wrong." }, 500);
+  }
+}
+
+function events(runtime: ReturnType<typeof getRuntime>, _user: UserRow): Response {
+  const encoder = new TextEncoder();
+  let unsubscribe = () => {};
+  const stream = new ReadableStream({
+    start(controller) {
+      const send = (payload: unknown) => {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      };
+      send(runtime.snapshot());
+      const listener = (payload: unknown) => send(payload);
+      runtime.listeners.add(listener);
+      unsubscribe = () => runtime.listeners.delete(listener);
+    },
+    cancel() {
+      unsubscribe();
+    },
+  });
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    },
+  });
+}
+
+function requireAdmin(user: UserRow): void {
+  if (user.role !== "admin") throw new HttpError(403, "forbidden", "An admin has to do that.");
+}
+
+function json(body: unknown, status = 200, extra?: HeadersInit): Response {
+  const headers = new Headers(extra);
+  headers.set("Content-Type", "application/json");
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown>> {
+  try {
+    const value = (await request.json()) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("bad");
+    return value as Record<string, unknown>;
+  } catch {
+    throw new HttpError(400, "invalid", "Send a JSON object.");
+  }
+}
+
+function str(body: Record<string, unknown>, key: string): string {
+  const value = body[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function num(body: Record<string, unknown>, key: string): number | undefined {
+  const value = body[key];
+  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+}
+
+function wssUrl(request: Request): string {
+  if (process.env.ASTERISK_WSS_URL) return process.env.ASTERISK_WSS_URL;
+  const configured = process.env.ASTERISK_PUBLIC_HOST || process.env.ASTERISK_EXTERNAL_IP;
+  const host = configured && configured !== "0.0.0.0" ? configured : new URL(request.url).hostname || "127.0.0.1";
+  return `wss://${host}:8089/ws`;
+}

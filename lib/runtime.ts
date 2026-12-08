@@ -1,0 +1,1291 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { eq, isNull } from "drizzle-orm";
+import { audioExten, audioUuid, callIdFromUuid } from "./audio-id";
+import { AmiClient, type AmiFrame } from "./ami";
+import { writeAsteriskGenerated } from "./asterisk-files";
+import { startCallAudio, stopCallAudio } from "./call-audio-server";
+import { hashPassword, readSession, signSession, sipPassword, verifyPassword } from "./auth";
+import { initialBoard, reduceBoard, toHuntChannels, type BoardChannel } from "./board";
+import { findCustomerByCaller } from "./customers";
+import { getDb, type AppDb } from "./db";
+import { gatewayConfig, loadLocalEnv } from "./env";
+import { issuePassword } from "./line-users";
+import { normalizeCallInstant } from "./call-instant";
+import { infinixRegistered } from "./infinix-registration";
+import { lineSignalFromDialStatus, mergeLineSignal, type LineSignal, type LineSignalState } from "./line-signal";
+import { parseNumber } from "./numbers";
+import { originateFields, planOutbound, simulateExtension, type TrunkMode } from "./outbound";
+import {
+  asteriskHasChannel,
+  listedHasLineChannel,
+  hangupChannelsForCall,
+  matchingLineChannels,
+  matchOpenCallChannels,
+} from "./runtime-channel";
+import { summarizeCalls } from "./stats";
+import { calls, customers, settings, sims, users, type UserRow } from "./schema";
+
+export class HttpError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const DISPOSITIONS = new Set(["answered", "no_answer", "callback", "order_confirmed"]);
+
+export interface PublicUser {
+  id: number;
+  username: string;
+  displayName: string;
+  role: string;
+  simSlot: number | null;
+  simNumber: string;
+}
+
+type Listener = (payload: unknown) => void;
+
+export class Runtime {
+  readonly version: number = 12;
+  readonly db: AppDb;
+  board: BoardChannel[];
+  listeners = new Set<Listener>();
+  ami: AmiClient | null = null;
+  amiState: "down" | "up" = "down";
+  issuedPasswords = new Map<number, string>();
+  private shopPhoneRegistered: boolean | null = null;
+  private lineSignals = new Map<number, LineSignal>();
+  private shopPhoneCheckedAt = 0;
+
+  constructor(db?: AppDb) {
+    loadLocalEnv();
+    this.db = db ?? getDb();
+    this.seed();
+    this.board = this.loadBoard();
+    void this.reconcileOpenCalls();
+    this.connectAmi();
+    if (process.env.AGENT_LINE_DISABLE_AUDIO !== "1") {
+      try {
+        startCallAudio((token, callUuid) => this.canHear(token, callUuid));
+      } catch (error) {
+        console.error("call audio", error instanceof Error ? error.message : error);
+      }
+    }
+  }
+
+  seed(): void {
+    const existing = this.db.select().from(users).all();
+    if (existing.length === 0) {
+      const adminPassword = process.env.ADMIN_PASSWORD;
+      if (adminPassword) {
+        this.insertUser({
+          username: process.env.ADMIN_USERNAME || "admin",
+          displayName: "Admin",
+          password: adminPassword,
+          role: "admin",
+        });
+      }
+    }
+    if (this.db.select().from(sims).all().length === 0) {
+      for (let slot = 1; slot <= 10; slot += 1) {
+        this.db
+          .insert(sims)
+          .values({
+            slot,
+            e164: "",
+            dialPrefix: "",
+            isPrimary: slot === 1,
+          })
+          .run();
+      }
+    }
+    const mode = this.db.select().from(settings).where(eq(settings.key, "trunk_mode")).get();
+    if (!mode) {
+      const gateway = gatewayConfig();
+      const defaultMode = gateway.host && gateway.username && gateway.password
+        ? "gateway"
+        : process.env.INFINIX_SIP_PASSWORD
+          ? "infinix"
+          : "gateway";
+      this.db.insert(settings).values({ key: "trunk_mode", value: defaultMode }).run();
+    }
+    this.syncAsteriskFiles();
+  }
+
+  snapshot() {
+    const trunkMode = this.trunkMode();
+    return {
+      channels: this.board,
+      ami: this.amiState,
+      trunkMode,
+      shopPhoneRegistered: trunkMode === "infinix" ? this.readShopPhoneRegistered() : null,
+      lineSignals: [...this.lineSignals.values()],
+      now: new Date().toISOString(),
+    };
+  }
+
+  private readShopPhoneRegistered(): boolean | null {
+    const now = Date.now();
+    if (this.shopPhoneCheckedAt === 0 || now - this.shopPhoneCheckedAt > 12_000) {
+      this.shopPhoneCheckedAt = now;
+      void asteriskText("pjsip show contacts").then((listing) => {
+        const next = listing ? infinixRegistered(listing) : null;
+        if (next === this.shopPhoneRegistered) return;
+        this.shopPhoneRegistered = next;
+        this.publish();
+      });
+    }
+    return this.shopPhoneRegistered;
+  }
+
+  publish(): void {
+    const payload = this.snapshot();
+    for (const listener of this.listeners) listener(payload);
+  }
+
+  trunkMode(): TrunkMode {
+    const row = this.db.select().from(settings).where(eq(settings.key, "trunk_mode")).get();
+    if (row?.value === "gateway" || row?.value === "infinix") return row.value;
+    return "gateway";
+  }
+
+  userFromToken(token: string | null): UserRow | null {
+    const secret = process.env.SESSION_SECRET;
+    if (!token || !secret) return null;
+    const id = readSession(token, secret);
+    if (!id) return null;
+    return this.db.select().from(users).where(eq(users.id, id)).get() ?? null;
+  }
+
+  login(username: string, password: string): { user: PublicUser; token: string } {
+    const secret = process.env.SESSION_SECRET;
+    if (!secret) throw new HttpError(500, "config", "Set SESSION_SECRET in the environment.");
+    const user = this.db.select().from(users).where(eq(users.username, username)).get();
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      throw new HttpError(401, "unauthorized", "That username or password is wrong.");
+    }
+    return { user: this.present(user), token: signSession(user.id, secret) };
+  }
+
+  listCustomers(query: string) {
+    const rows = this.db.select().from(customers).all();
+    const needle = query.trim().toLowerCase();
+    const filtered = needle
+      ? rows.filter((row) => row.name.toLowerCase().includes(needle) || row.mobile.includes(needle))
+      : rows;
+    return filtered.map(publicCustomer);
+  }
+
+  lookupCustomer(rawNumber: string) {
+    const rows = this.db.select().from(customers).all();
+    const found = findCustomerByCaller(rows, rawNumber);
+    return found ? publicCustomer(found) : null;
+  }
+
+  createCustomer(input: {
+    name: string;
+    mobile: string;
+    city: string;
+    orderRef: string;
+    notes: string;
+    callId?: number;
+  }) {
+    const parsed = parseNumber(input.mobile);
+    if (!input.name || parsed.kind === "invalid") {
+      throw new HttpError(400, "invalid", "A customer needs a name and a dialable mobile.");
+    }
+    const existing = findCustomerByCaller(this.db.select().from(customers).all(), parsed.stored);
+    const row =
+      existing ??
+      this.db
+        .insert(customers)
+        .values({
+          name: input.name,
+          mobile: parsed.stored,
+          city: input.city,
+          orderRef: input.orderRef,
+          notes: input.notes,
+          createdAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+    if (!row) throw new HttpError(500, "server", "The customer could not be saved.");
+    if (input.callId) {
+      this.db.update(calls).set({ customerId: row.id }).where(eq(calls.id, input.callId)).run();
+    }
+    return publicCustomer(row);
+  }
+
+  updateCustomer(id: number, patch: { name?: string; city?: string; orderRef?: string; notes?: string; mobile?: string }) {
+    const current = this.db.select().from(customers).where(eq(customers.id, id)).get();
+    if (!current) throw new HttpError(404, "not_found", "That customer does not exist.");
+    const mobile = patch.mobile ? parseNumber(patch.mobile) : null;
+    if (mobile && mobile.kind === "invalid") throw new HttpError(400, "invalid", "That mobile cannot be stored.");
+    this.db
+      .update(customers)
+      .set({
+        name: patch.name || current.name,
+        city: patch.city ?? current.city,
+        orderRef: patch.orderRef ?? current.orderRef,
+        notes: patch.notes ?? current.notes,
+        mobile: mobile?.stored ?? current.mobile,
+      })
+      .where(eq(customers.id, id))
+      .run();
+    return publicCustomer(this.db.select().from(customers).where(eq(customers.id, id)).get()!);
+  }
+
+  listCalls(actor: UserRow, customerId?: number) {
+    const rows = this.db.select().from(calls).all().sort((a, b) => b.id - a.id);
+    return rows
+      .filter((row) => (actor.role === "admin" ? true : row.agentId === actor.id))
+      .filter((row) => (customerId ? row.customerId === customerId : true))
+      .slice(0, 200)
+      .map((row) => this.hydrateCall(row));
+  }
+
+  async placeCall(user: UserRow, input: { number?: string; customerId?: number; confirmInternational?: boolean }) {
+    if (user.role !== "agent") throw new HttpError(403, "forbidden", "Sign in as an agent to place a call.");
+    if (!user.simSlot) throw new HttpError(400, "invalid", "An admin has not assigned a number to you.");
+    const openForAgent = this.db
+      .select()
+      .from(calls)
+      .where(isNull(calls.endedAt))
+      .all()
+      .filter((row) => row.agentId === user.id);
+    if (openForAgent.length > 0) {
+      throw new HttpError(409, "line_busy", "Finish the open call on your line before placing another.");
+    }
+    const ownLine = this.board.find((channel) => channel.slot === user.simSlot);
+    if (ownLine && ownLine.state !== "idle") {
+      throw new HttpError(409, "line_busy", "Your line is not idle.");
+    }
+    const mode = this.trunkMode();
+    if (mode === "gateway") {
+      const gateway = gatewayConfig();
+      if (!gateway.host || !gateway.username || !gateway.password) {
+        throw new HttpError(409, "gateway_not_configured", "An admin must configure the GSM gateway before calls can be placed.");
+      }
+    }
+    if (mode === "infinix" && !process.env.INFINIX_SIP_PASSWORD) {
+      throw new HttpError(409, "phone_not_configured", "An admin must configure the Infinix SIP account before calls can be placed.");
+    }
+    const customer = input.customerId
+      ? this.db.select().from(customers).where(eq(customers.id, input.customerId)).get()
+      : undefined;
+    const raw = input.number || customer?.mobile || "";
+    const plan = planOutbound({
+      rawNumber: raw,
+      confirmInternational: Boolean(input.confirmInternational),
+      channels: toHuntChannels(this.board),
+      mode: this.trunkMode(),
+      ownSlot: user.simSlot ?? undefined,
+    });
+    if (!plan.ok) {
+      const status = plan.reason === "lines_full" ? 409 : plan.reason === "confirm_international" ? 428 : 400;
+      throw new HttpError(status, plan.reason, plan.message);
+    }
+    const duplicateWindowMs = 4000;
+    const since = new Date(Date.now() - duplicateWindowMs).toISOString();
+    const recentDup = this.db
+      .select()
+      .from(calls)
+      .all()
+      .find(
+        (row) =>
+          row.agentId === user.id &&
+          row.remoteNumber === plan.parsed.stored &&
+          row.startedAt >= since,
+      );
+    if (recentDup) {
+      throw new HttpError(409, "duplicate_call", "That number was just dialed. Wait a moment before retrying.");
+    }
+    const call = this.db
+      .insert(calls)
+      .values({
+        agentId: user.id,
+        customerId: customer?.id ?? findCustomerByCaller(this.db.select().from(customers).all(), plan.parsed.stored)?.id ?? null,
+        direction: "outbound",
+        simSlot: plan.sim.slot,
+        simNumber: plan.sim.e164,
+        remoteNumber: plan.parsed.stored,
+        startedAt: new Date().toISOString(),
+        note: "",
+      })
+      .returning()
+      .get()!;
+    this.board = reduceBoard(this.board, {
+      type: "ringing",
+      slot: plan.sim.slot,
+      remoteNumber: plan.parsed.stored,
+      direction: "outbound",
+      callId: call.id,
+    });
+    try {
+      const fields = originateFields(this.trunkMode(), user.sipUsername, plan.dial.target, plan.dial.callerId);
+      await this.originate(
+        fields,
+        {
+          DIALTARGET: plan.dial.target,
+          SIM_SLOT: String(plan.sim.slot),
+          SIM_NUMBER: plan.sim.e164,
+          SIM_CALLERID: plan.dial.callerId,
+          // Inherit onto the Infinix Dial leg for U(infinix-media^...).
+          __AUDIO_ID: audioUuid(call.id),
+          AUDIO_ID: audioUuid(call.id),
+        },
+        plan.sim.slot,
+        call.id,
+      );
+    } catch (error) {
+      this.finishCall(call.id, "no_answer", undefined, undefined, true);
+      throw error;
+    }
+    this.publish();
+    return { call: this.hydrateCall(call), sim: { slot: plan.sim.slot, e164: plan.sim.e164 } };
+  }
+
+  async simulateInbound(slot: number, callerNumber: string) {
+    const parsed = parseNumber(callerNumber);
+    if (parsed.kind === "invalid") throw new HttpError(400, "invalid", "That caller number cannot be used.");
+    const channel = this.board.find((item) => item.slot === slot);
+    if (!channel) throw new HttpError(400, "invalid", "Choose a SIM slot from 1 to 10.");
+    if (channel.state !== "idle") throw new HttpError(409, "lines_full", "That line is busy.");
+    const call = this.db
+      .insert(calls)
+      .values({
+        direction: "inbound",
+        simSlot: slot,
+        simNumber: channel.e164,
+        remoteNumber: parsed.stored,
+        customerId: findCustomerByCaller(this.db.select().from(customers).all(), parsed.stored)?.id ?? null,
+        startedAt: new Date().toISOString(),
+        note: "",
+      })
+      .returning()
+      .get()!;
+    this.board = reduceBoard(this.board, {
+      type: "ringing",
+      slot,
+      remoteNumber: parsed.stored,
+      direction: "inbound",
+      callId: call.id,
+    });
+    try {
+      await this.originate(
+        {
+          Channel: "Local/s@sim-customer",
+          Context: "sim-inbound",
+          Exten: simulateExtension(slot, parsed.gateway),
+          Priority: "1",
+          Async: "true",
+          Timeout: "30000",
+          CallerID: parsed.gateway,
+        },
+        { SIM_SLOT: String(slot), SIM_NUMBER: channel.e164 },
+        slot,
+        call.id,
+      );
+    } catch (error) {
+      this.finishCall(call.id, "no_answer", undefined, undefined, true);
+      throw error;
+    }
+    this.publish();
+    return { call: this.hydrateCall(call), sim: { slot, e164: channel.e164 } };
+  }
+
+  async updateCall(user: UserRow, id: number, patch: { note?: string; disposition?: string; end?: boolean; answer?: boolean; customerId?: number }) {
+    const call = this.db.select().from(calls).where(eq(calls.id, id)).get();
+    if (!call) throw new HttpError(404, "not_found", "That call does not exist.");
+    if (user.role !== "admin" && call.agentId && call.agentId !== user.id) {
+      throw new HttpError(403, "forbidden", "This call belongs to another agent.");
+    }
+    if (patch.disposition && !DISPOSITIONS.has(patch.disposition)) {
+      throw new HttpError(400, "invalid", "Disposition must be answered, no answer, callback, or order confirmed.");
+    }
+    if (patch.answer) await this.answerInbound(user, call);
+    if (patch.end) {
+      console.log(`call ${id} hangup requested`);
+      if (call.endedAt) {
+        if (patch.note !== undefined || patch.disposition || patch.customerId !== undefined) {
+          this.db
+            .update(calls)
+            .set({
+              note: patch.note ?? call.note,
+              disposition: patch.disposition ?? call.disposition,
+              customerId: patch.customerId ?? call.customerId,
+            })
+            .where(eq(calls.id, id))
+            .run();
+        }
+        this.publish();
+        return this.hydrateCall(this.db.select().from(calls).where(eq(calls.id, id)).get()!);
+      }
+      const listed = await asteriskQuery("core show channels concise");
+      const noLineChannels = listedHasLineChannel(listed) === false;
+      if (noLineChannels) {
+        this.liveChannels.delete(id);
+        this.finishCall(id, patch.disposition ?? call.disposition ?? undefined, patch.note, patch.customerId);
+      } else if (listed === null) {
+        throw new HttpError(503, "hangup_pending", "Could not query Asterisk channels. Retry Hang up.");
+      } else {
+        await this.refreshCallChannel(id);
+        const targets = this.callMatchNumbers(call);
+        const channels = hangupChannelsForCall(
+          listed,
+          call.direction,
+          this.trunkMode(),
+          targets,
+          this.liveChannels.get(id),
+        );
+        if (channels.length === 0) {
+          throw new HttpError(
+            503,
+            "hangup_pending",
+            "Asterisk has not identified channels for this call. You can retry Hang up.",
+          );
+        }
+        console.log(`call ${id} hangup channels ${channels.join(", ")}`);
+        for (const channel of channels) {
+          await this.dropLine(channel);
+        }
+        const after = await asteriskQuery("core show channels concise");
+        const stillMatched = hangupChannelsForCall(after ?? "", call.direction, this.trunkMode(), targets);
+        if (stillMatched.length > 0) {
+          throw new HttpError(503, "hangup_pending", "Asterisk has not confirmed the call ended. You can retry Hang up.");
+        }
+        this.liveChannels.delete(id);
+        this.finishCall(id, patch.disposition ?? call.disposition ?? undefined, patch.note, patch.customerId);
+      }
+    }
+    else {
+      this.db
+        .update(calls)
+        .set({
+          note: patch.note ?? call.note,
+          disposition: patch.disposition ?? call.disposition,
+          customerId: patch.customerId ?? call.customerId,
+        })
+        .where(eq(calls.id, id))
+        .run();
+    }
+    this.publish();
+    return this.hydrateCall(this.db.select().from(calls).where(eq(calls.id, id)).get()!);
+  }
+
+  saveSims(input: { slot: number; e164: string; dialPrefix: string; isPrimary: boolean }[]) {
+    if (input.length !== 10) throw new HttpError(400, "invalid", "Save all ten SIM slots together.");
+    const slots = new Set(input.map((item) => item.slot));
+    if (slots.size !== 10 || input.some((item) => item.slot < 1 || item.slot > 10)) {
+      throw new HttpError(400, "invalid", "Slots must be 1 through 10.");
+    }
+    if (input.filter((item) => item.isPrimary).length !== 1) {
+      throw new HttpError(400, "invalid", "Mark exactly one primary SIM.");
+    }
+    const normalized = input.map((item) => {
+      if (!item.e164.trim()) return { ...item, e164: "" };
+      const parsed = parseNumber(item.e164);
+      if (parsed.kind !== "pakistani") throw new HttpError(400, "invalid", `Slot ${item.slot} needs a Pakistani mobile.`);
+      return { ...item, e164: parsed.stored };
+    });
+    for (const item of normalized) {
+      this.db
+        .update(sims)
+        .set({ e164: item.e164, dialPrefix: item.dialPrefix, isPrimary: item.isPrimary })
+        .where(eq(sims.slot, item.slot))
+        .run();
+    }
+    this.board = reduceBoard(this.board, { type: "sims", sims: this.db.select().from(sims).all() });
+    this.syncAsteriskFiles();
+    this.publish();
+    return this.board;
+  }
+
+  saveTrunkMode(mode: string): TrunkMode {
+    if (mode !== "simulate" && mode !== "gateway" && mode !== "infinix") {
+      throw new HttpError(400, "invalid", "Trunk mode is simulate, infinix, or gateway.");
+    }
+    if (mode === "simulate" && process.env.NODE_ENV === "production") {
+      throw new HttpError(400, "invalid", "Simulation mode is available only in development.");
+    }
+    if (mode === "gateway") {
+      const gateway = gatewayConfig();
+      if (!gateway.host || !gateway.username || !gateway.password) {
+        throw new HttpError(400, "gateway_not_configured", "Enter the GSM gateway host, SIP username, and password before selecting this route.");
+      }
+    }
+    this.db.update(settings).set({ value: mode }).where(eq(settings.key, "trunk_mode")).run();
+    this.syncAsteriskFiles();
+    this.publish();
+    return mode;
+  }
+
+  saveGateway(input: { host?: string; port?: string; username?: string; password?: string }) {
+    if (input.password && /[\r\n;"]/.test(input.password)) {
+      throw new HttpError(400, "invalid", "The SIP password cannot include quotes, semicolons, or line breaks.");
+    }
+    const next = {
+      GATEWAY_HOST: input.host?.trim() ?? process.env.GATEWAY_HOST ?? "",
+      GATEWAY_PORT: input.port?.trim() || process.env.GATEWAY_PORT || "5060",
+      GATEWAY_USERNAME: input.username?.trim() ?? process.env.GATEWAY_USERNAME ?? "",
+      GATEWAY_SIP_PASSWORD: input.password ? input.password : process.env.GATEWAY_SIP_PASSWORD ?? "",
+    };
+    const file = path.join(process.cwd(), "data", "gateway.env");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const body = Object.entries(next)
+      .map(([key, value]) => `${key}=${value}`)
+      .join("\n");
+    fs.writeFileSync(file, `${body}\n`, { mode: 0o600 });
+    Object.assign(process.env, next);
+    this.syncAsteriskFiles();
+    return {
+      host: next.GATEWAY_HOST,
+      port: next.GATEWAY_PORT,
+      username: next.GATEWAY_USERNAME,
+      passwordSet: Boolean(next.GATEWAY_SIP_PASSWORD),
+    };
+  }
+
+  createAgent(input: { username: string; displayName: string; password: string; simSlot?: number | null }) {
+    if (!/^[a-z][a-z0-9]{1,30}$/.test(input.username)) {
+      throw new HttpError(400, "invalid", "Username must start with a letter and use lowercase letters or digits.");
+    }
+    if (input.password.length < 8) throw new HttpError(400, "invalid", "Use a password of at least 8 characters.");
+    const row = this.insertUser({ ...input, role: "agent", simSlot: null });
+    if (input.simSlot) return this.assignSim(row.id, input.simSlot);
+    this.syncAsteriskFiles();
+    void this.queueAdd(row);
+    void this.reloadPjsip();
+    return this.present(row);
+  }
+
+  assignSim(id: number, simSlot: number | null) {
+    const user = this.db.select().from(users).where(eq(users.id, id)).get();
+    if (!user || user.role !== "agent") throw new HttpError(404, "not_found", "That person does not exist.");
+    if (simSlot !== null && (!Number.isInteger(simSlot) || simSlot < 1 || simSlot > 10)) {
+      throw new HttpError(400, "invalid", "Choose a SIM from 1 to 10.");
+    }
+    if (simSlot !== null) {
+      const sim = this.db.select().from(sims).where(eq(sims.slot, simSlot)).get();
+      if (!sim?.e164) throw new HttpError(400, "invalid", "That SIM has no number yet.");
+      for (const holder of this.db.select().from(users).all()) {
+        if (holder.simSlot === simSlot && holder.id !== id) {
+          this.db.update(users).set({ simSlot: null }).where(eq(users.id, holder.id)).run();
+        }
+      }
+    }
+    this.db.update(users).set({ simSlot }).where(eq(users.id, id)).run();
+    this.syncAsteriskFiles();
+    void this.queueAdd(user);
+    void this.reloadPjsip();
+    return this.present(this.db.select().from(users).where(eq(users.id, id)).get()!);
+  }
+
+  deleteAgent(id: number) {
+    const user = this.db.select().from(users).where(eq(users.id, id)).get();
+    if (!user || user.role !== "agent") throw new HttpError(404, "not_found", "That person does not exist.");
+    this.db.delete(users).where(eq(users.id, id)).run();
+    this.syncAsteriskFiles();
+    void this.reloadPjsip();
+  }
+
+  gatewayStatus() {
+    const gateway = gatewayConfig();
+    return {
+      host: gateway.host,
+      port: gateway.port,
+      username: gateway.username,
+      passwordSet: Boolean(gateway.password),
+      trunkMode: this.trunkMode(),
+      infinix: {
+        username: "infinix",
+        host: process.env.ASTERISK_EXTERNAL_IP || "",
+        port: "5060",
+        ready: Boolean(process.env.INFINIX_SIP_PASSWORD),
+      },
+    };
+  }
+
+  health() {
+    return {
+      ok: true,
+      ami: this.amiState,
+      trunkMode: this.trunkMode(),
+      sessionConfigured: Boolean(process.env.SESSION_SECRET),
+      gatewayConfigured: Boolean(process.env.GATEWAY_HOST),
+      infinixConfigured: Boolean(process.env.INFINIX_SIP_PASSWORD),
+      adminReady: this.db.select().from(users).all().some((user) => user.role === "admin"),
+    };
+  }
+
+  present(user: UserRow): PublicUser {
+    const sim = user.simSlot ? this.db.select().from(sims).where(eq(sims.slot, user.simSlot)).get() : undefined;
+    return {
+      id: user.id,
+      username: user.username,
+      displayName: user.displayName,
+      role: user.role,
+      simSlot: user.simSlot,
+      simNumber: sim?.e164 ?? "",
+    };
+  }
+
+  listLines() {
+    const simRows = this.db.select().from(sims).all();
+    const agents = this.db.select().from(users).all().filter((user) => user.role === "agent");
+    return {
+      lines: simRows.map((sim) => {
+        const user = agents.find((agent) => agent.simSlot === sim.slot);
+        return {
+          slot: sim.slot,
+          e164: sim.e164,
+          isPrimary: sim.isPrimary,
+          user: user ? this.present(user) : null,
+          password: user ? this.issuedPasswords.get(user.id) ?? null : null,
+        };
+      }),
+      agents: agents.filter((agent) => !agent.simSlot).map((agent) => this.present(agent)),
+    };
+  }
+
+  callStats(now = new Date()) {
+    const simRows = this.db.select().from(sims).all();
+    const agentRows = this.db.select().from(users).all();
+    const rows = this.db.select().from(calls).all();
+    const timeZone = process.env.AGENT_LINE_TIMEZONE ?? "America/New_York";
+    return summarizeCalls(
+      rows.map((row) => ({
+        startedAt: row.startedAt,
+        endedAt: row.endedAt,
+        direction: row.direction,
+        simSlot: row.simSlot,
+        simNumber: row.simNumber,
+        agentName: agentRows.find((agent) => agent.id === row.agentId)?.displayName ?? "",
+      })),
+      simRows.map((sim) => ({ slot: sim.slot, e164: sim.e164 })),
+      now,
+      timeZone,
+    );
+  }
+
+  resetAgentPassword(id: number) {
+    const user = this.db.select().from(users).where(eq(users.id, id)).get();
+    if (!user || user.role !== "agent") throw new HttpError(404, "not_found", "That agent does not exist.");
+    const password = issuePassword();
+    this.db.update(users).set({ passwordHash: hashPassword(password) }).where(eq(users.id, id)).run();
+    this.issuedPasswords.set(id, password);
+    return { username: user.username, password, simSlot: user.simSlot };
+  }
+
+  private insertUser(input: {
+    username: string;
+    displayName: string;
+    password: string;
+    role: string;
+    simSlot?: number | null;
+  }): UserRow {
+    return this.db
+      .insert(users)
+      .values({
+        username: input.username,
+        displayName: input.displayName,
+        passwordHash: hashPassword(input.password),
+        role: input.role,
+        sipUsername: input.username,
+        sipPassword: sipPassword(),
+        simSlot: input.simSlot ?? null,
+      })
+      .returning()
+      .get()!;
+  }
+
+  private loadBoard(): BoardChannel[] {
+    let board = reduceBoard(initialBoard(), { type: "sims", sims: this.db.select().from(sims).all() });
+    const open = this.db.select().from(calls).where(isNull(calls.endedAt)).all();
+    for (const call of open) {
+      if (!call.simSlot) continue;
+      board = reduceBoard(board, {
+        type: "ringing",
+        slot: call.simSlot,
+        remoteNumber: call.remoteNumber,
+        direction: call.direction === "outbound" ? "outbound" : "inbound",
+        callId: call.id,
+      });
+      if (!call.agentId) continue;
+      const agent = this.db.select().from(users).where(eq(users.id, call.agentId)).get();
+      if (!agent) continue;
+      board = reduceBoard(board, {
+        type: "answered",
+        slot: call.simSlot,
+        agentName: agent.displayName,
+        agentUsername: agent.sipUsername,
+      });
+    }
+    return board;
+  }
+
+  private hydrateCall(call: { id: number; agentId: number | null; customerId: number | null; direction: string; simSlot: number | null; simNumber: string; remoteNumber: string; startedAt: string; endedAt: string | null; disposition: string | null; note: string }) {
+    const agent = call.agentId ? this.db.select().from(users).where(eq(users.id, call.agentId)).get() : undefined;
+    const customer = call.customerId ? this.db.select().from(customers).where(eq(customers.id, call.customerId)).get() : undefined;
+    return {
+      id: call.id,
+      direction: call.direction,
+      simSlot: call.simSlot,
+      simNumber: call.simNumber,
+      remoteNumber: call.remoteNumber,
+      startedAt: call.startedAt,
+      endedAt: normalizeCallInstant(call.endedAt),
+      disposition: call.disposition,
+      note: call.note,
+      agent: agent ? this.present(agent) : null,
+      customer: customer ? publicCustomer(customer) : null,
+      lineSignal: this.lineSignals.get(call.id)?.state ?? null,
+    };
+  }
+
+  /** Record what the shop phone line is doing so the desk can play ringback/busy tones. */
+  private noteLineSignal(callId: number | null | undefined, state: LineSignalState | null): void {
+    if (!callId || !state) return;
+    const previous = this.lineSignals.get(callId)?.state;
+    const next = mergeLineSignal(previous, state);
+    if (next === previous) return;
+    this.lineSignals.delete(callId);
+    this.lineSignals.set(callId, { callId, state: next, at: new Date().toISOString() });
+    while (this.lineSignals.size > 20) {
+      const oldest = this.lineSignals.keys().next().value;
+      if (oldest === undefined) break;
+      this.lineSignals.delete(oldest);
+    }
+    console.log(`call ${callId} line ${next}`);
+    this.publish();
+  }
+
+  private resolveFinishDisposition(
+    id: number,
+    disposition: string | undefined,
+    call: { startedAt: string; disposition: string | null },
+  ): string | null | undefined {
+    if (disposition) return disposition;
+    if (call.disposition) return call.disposition;
+    const signal = this.lineSignals.get(id)?.state;
+    if (signal === "answered") return "answered";
+    const talkedMs = Date.now() - Date.parse(call.startedAt);
+    if (talkedMs >= 20_000 && signal !== "busy" && signal !== "unreachable") return "answered";
+    return undefined;
+  }
+
+  private markCallAnswered(callId: number): void {
+    const call = this.db.select().from(calls).where(eq(calls.id, callId)).get();
+    if (!call || call.endedAt) return;
+    const slot =
+      this.board.find((channel) => channel.callId === callId && channel.state !== "idle") ??
+      this.board.find((channel) => channel.state === "ringing" && channel.callId === callId);
+    const agent = call.agentId ? this.db.select().from(users).where(eq(users.id, call.agentId)).get() : undefined;
+    if (slot) {
+      this.board = reduceBoard(this.board, {
+        type: "answered",
+        slot: slot.slot,
+        agentName: agent?.displayName ?? "Agent",
+        agentUsername: agent?.sipUsername ?? "",
+      });
+    }
+    this.noteLineSignal(callId, "answered");
+    if (!call.disposition) {
+      this.db.update(calls).set({ disposition: "answered" }).where(eq(calls.id, callId)).run();
+    }
+    this.publish();
+  }
+
+  private finishCall(id: number, disposition?: string, note?: string, customerId?: number, drop = false): void {
+    const call = this.db.select().from(calls).where(eq(calls.id, id)).get();
+    if (!call) return;
+    if (drop && !call.endedAt) {
+      void (async () => {
+        let channel = this.liveChannels.get(id);
+        if (!channel) {
+          await this.refreshCallChannel(id);
+          channel = this.liveChannels.get(id);
+        }
+        const gone = await this.dropLine(channel);
+        if (!gone) return;
+        this.liveChannels.delete(id);
+        this.finishCall(id, disposition, note, customerId);
+      })();
+      return;
+    }
+    const resolvedDisposition = this.resolveFinishDisposition(id, disposition, call);
+    this.db
+      .update(calls)
+      .set({
+        endedAt: call.endedAt ?? new Date().toISOString(),
+        disposition: resolvedDisposition ?? call.disposition,
+        note: note ?? call.note,
+        customerId: customerId ?? call.customerId,
+      })
+      .where(eq(calls.id, id))
+      .run();
+    this.lineSignals.delete(id);
+    if (call.simSlot) this.board = reduceBoard(this.board, { type: "idle", slot: call.simSlot });
+    const channel = this.liveChannels.get(id);
+    this.liveChannels.delete(id);
+    const alreadyEnded = Boolean(call.endedAt);
+    if (!alreadyEnded && drop) void this.dropLine(channel);
+    this.publish();
+  }
+
+  private async dropLine(channel?: string): Promise<boolean> {
+    if (!channel) return false;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const present = await this.hasAsteriskChannel(channel);
+      if (present === null) return false;
+      if (!present) return true;
+      if (this.ami && this.amiState === "up") {
+        try {
+          await this.ami.action({ Action: "Hangup", Channel: channel, Cause: "16" });
+        } catch {
+          // The CLI hangup below still runs.
+        }
+      }
+      await asteriskCli(`channel request hangup ${channel}`);
+      await delay(500);
+    }
+    return (await this.hasAsteriskChannel(channel)) === false;
+  }
+
+  private hasAsteriskChannel(channel: string): Promise<boolean | null> {
+    return asteriskHasChannel(asteriskQuery, channel);
+  }
+
+  private syncAsteriskFiles(): void {
+    const people = this.db.select().from(users).all();
+    const simRows = this.db.select().from(sims).all();
+    const agents = people
+      .filter((user) => user.role === "agent")
+      .map((user) => ({ sipUsername: user.sipUsername, sipPassword: user.sipPassword }));
+    const routes = simRows.flatMap((sim) => {
+      const owner = people.find((user) => user.role === "agent" && user.simSlot === sim.slot);
+      if (!owner || !sim.e164) return [];
+      return [{ slot: sim.slot, sipUsername: owner.sipUsername, dids: dialedNumbers(sim.e164) }];
+    });
+    writeAsteriskGenerated(process.cwd(), agents, gatewayConfig(), routes, process.env.INFINIX_SIP_PASSWORD ?? "");
+    void asteriskCli("dialplan reload");
+    void asteriskCli("pjsip reload");
+  }
+
+  private connectAmi(): void {
+    const secret = process.env.AMI_SECRET;
+    if (!secret || process.env.AGENT_LINE_DISABLE_AMI === "1") return;
+    const client = new AmiClient({
+      host: process.env.AMI_HOST || "127.0.0.1",
+      port: Number(process.env.AMI_PORT || 5038),
+      username: process.env.AMI_USERNAME || "portal",
+      secret,
+    });
+    client.on("ready", () => {
+      this.amiState = "up";
+      void this.queueAddAll();
+      void this.reconcileOpenCalls();
+    });
+    client.on("down", () => {
+      this.amiState = "down";
+      this.publish();
+    });
+    client.on("event", (frame: AmiFrame) => this.onAmi(frame));
+    client.start();
+    this.ami = client;
+  }
+
+  private async originate(
+    fields: Record<string, string>,
+    variables: Record<string, string>,
+    slot: number,
+    callId: number,
+  ): Promise<void> {
+    if (!this.ami || this.amiState !== "up") {
+      throw new HttpError(503, "asterisk_unavailable", "The PBX is not reachable. Start Asterisk and try again.");
+    }
+    await this.ami.action({ Action: "Originate", ...fields }, variables, 8000, (actionId) => {
+      this.pending.set(actionId, { slot, callId });
+    });
+  }
+
+  private pending = new Map<string, { slot: number; callId: number }>();
+  private liveChannels = new Map<number, string>();
+
+  private onAmi(frame: AmiFrame): void {
+    if (frame.Event === "OriginateResponse" && frame.ActionID) {
+      const pending = this.pending.get(frame.ActionID);
+      this.pending.delete(frame.ActionID);
+      if (!pending) return;
+      if (frame.Response === "Failure") this.finishCall(pending.callId, "no_answer");
+      else if (frame.Channel) {
+        this.liveChannels.set(pending.callId, frame.Channel);
+        void this.finishIfLineGone(pending.callId, frame.Channel);
+      }
+      return;
+    }
+    if (frame.Event === "AgentConnect") {
+      const username = sipUser(frame.Interface) || sipUser(frame.MemberName) || sipUser(frame.DestChannel);
+      const caller = frame.CallerIDNum ? parseNumber(frame.CallerIDNum).stored : "";
+      const slot = this.board.find(
+        (channel) => channel.state === "ringing" && (!caller || channel.remoteNumber === caller),
+      );
+      const agent = username ? this.db.select().from(users).where(eq(users.sipUsername, username)).get() : undefined;
+      if (slot && agent) {
+        this.board = reduceBoard(this.board, {
+          type: "answered",
+          slot: slot.slot,
+          agentName: agent.displayName,
+          agentUsername: agent.sipUsername,
+        });
+        if (slot.callId) this.db.update(calls).set({ agentId: agent.id }).where(eq(calls.id, slot.callId)).run();
+        this.publish();
+      }
+      return;
+    }
+    if (frame.Event === "UserEvent" && frame.UserEvent === "SimReport" && frame.Direction === "inbound") {
+      const callId = this.noteInbound(frame.Slot, frame.Caller);
+      if (callId && frame.Channel) this.liveChannels.set(callId, frame.Channel);
+      return;
+    }
+    if (frame.Event === "UserEvent" && frame.UserEvent === "LineAnswered") {
+      const callId = frame.AudioId ? callIdFromUuid(frame.AudioId) : null;
+      if (callId) this.markCallAnswered(callId);
+      return;
+    }
+    if (frame.Event === "UserEvent" && frame.UserEvent === "LineDialResult") {
+      const callId = frame.AudioId ? callIdFromUuid(frame.AudioId) : null;
+      const status = (frame.DialStatus ?? "").trim().toUpperCase();
+      if (status === "ANSWER") {
+        if (callId) this.markCallAnswered(callId);
+        return;
+      }
+      const signal = lineSignalFromDialStatus(frame.DialStatus);
+      if (signal === "no_answer" && callId) {
+        const call = this.db.select().from(calls).where(eq(calls.id, callId)).get();
+        const prior = this.lineSignals.get(callId)?.state;
+        const talkedMs = call ? Date.now() - Date.parse(call.startedAt) : 0;
+        if (prior === "answered" || talkedMs >= 20_000) return;
+      }
+      this.noteLineSignal(callId, signal);
+      return;
+    }
+    if (frame.Event === "Newstate" && frame.ChannelStateDesc === "Ringing" && sipUser(frame.Channel) === "infinix") {
+      // The phone sent SIP 180: the GSM callee is really ringing now.
+      const slot = this.board.find(
+        (channel) => channel.state === "ringing" && channel.direction === "outbound" && channel.callId,
+      );
+      this.noteLineSignal(slot?.callId, "ringing");
+      return;
+    }
+    if (frame.Event === "Newstate" && frame.ChannelStateDesc === "Up") {
+      if (sipUser(frame.Channel) === "infinix") this.noteLineAnswered();
+      else this.noteAgentAnswer(sipUser(frame.Channel));
+      return;
+    }
+    if (frame.Event === "Hangup") {
+      const name = frame.Channel || "";
+      let callId = this.callIdForChannel(name);
+      if (!callId) {
+        const boardCallId = this.board.find((channel) => channel.callId && channel.state !== "idle")?.callId;
+        if (boardCallId) {
+          const open = this.db.select().from(calls).where(eq(calls.id, boardCallId)).get();
+          if (open && !open.endedAt) callId = boardCallId;
+        }
+      }
+      if (callId) {
+        void this.finishIfLineGone(callId, name);
+        return;
+      }
+      const username = sipUser(name);
+      if (username) return;
+      const caller = frame.CallerIDNum ? parseNumber(frame.CallerIDNum).stored : "";
+      const ringing = this.board.find((channel) => channel.state === "ringing" && caller && channel.remoteNumber === caller);
+      if (ringing?.callId) void this.finishIfLineGone(ringing.callId, frame.Channel || "", "no_answer");
+      const busy = this.board.find((channel) => channel.state === "busy" && channel.callId);
+      if (busy?.callId) void this.finishIfLineGone(busy.callId, name);
+    }
+  }
+
+  private callIdForChannel(name: string): number | undefined {
+    for (const [id, channel] of this.liveChannels) if (channel === name) return id;
+    return undefined;
+  }
+
+  private async finishIfLineGone(callId: number, channel: string, disposition?: string): Promise<void> {
+    if (!channel) return;
+    await delay(700);
+    if ((await this.hasAsteriskChannel(channel)) !== false) return;
+    await delay(500);
+    if ((await this.hasAsteriskChannel(channel)) !== false) return;
+    const call = this.db.select().from(calls).where(eq(calls.id, callId)).get();
+    if (!call || call.endedAt) return;
+    this.finishCall(callId, disposition ?? call.disposition ?? undefined);
+  }
+
+  private callMatchNumbers(call: { remoteNumber: string }): string[] {
+    const parsed = parseNumber(call.remoteNumber);
+    return parsed.kind === "pakistani"
+      ? [parsed.gateway, parsed.stored.replace(/\D/g, "")]
+      : [call.remoteNumber.replace(/\D/g, "")];
+  }
+
+  private callGoneFromPbx(
+    call: { direction: string; remoteNumber: string },
+    listed: string | null,
+  ): boolean | null {
+    const hasLine = listedHasLineChannel(listed);
+    if (hasLine === null) return null;
+    if (!hasLine) return true;
+    if (listed === null) return null;
+    const matches = matchingLineChannels(listed, call.direction, this.trunkMode(), this.callMatchNumbers(call));
+    return matches.length === 0;
+  }
+
+  private async refreshCallChannel(callId: number): Promise<void> {
+    const call = this.db.select().from(calls).where(eq(calls.id, callId)).get();
+    if (!call || call.endedAt) return;
+    const listed = await asteriskQuery("core show channels concise");
+    if (listed === null) return;
+    const matches = matchingLineChannels(listed, call.direction, this.trunkMode(), this.callMatchNumbers(call));
+    if (matches.length === 1) this.liveChannels.set(callId, matches[0]);
+  }
+
+  private async reconcileOpenCalls(): Promise<void> {
+    const listed = await asteriskQuery("core show channels concise");
+    if (listed === null) {
+      console.warn("call recovery skipped: Asterisk channel query failed");
+      return;
+    }
+    const open = this.db.select().from(calls).where(isNull(calls.endedAt)).all();
+    if (open.length === 0) return;
+
+  const hasLine = listedHasLineChannel(listed);
+    if (hasLine === false) {
+      for (const call of open) {
+        console.warn(`closing orphan call ${call.id}: no line channels in Asterisk`);
+        this.liveChannels.delete(call.id);
+        this.finishCall(call.id, call.disposition ?? "no_answer");
+      }
+      this.publish();
+      return;
+    }
+
+    if (this.trunkMode() === "infinix") {
+      const result = matchOpenCallChannels(listed, open, this.trunkMode());
+      for (const [id, channel] of result.matched) this.liveChannels.set(id, channel);
+      for (const id of result.orphaned) {
+        const call = open.find((item) => item.id === id);
+        if (!call) continue;
+        console.warn(`closing orphan call ${id}: no matching line channel in Asterisk`);
+        this.liveChannels.delete(id);
+        this.finishCall(id, call.disposition ?? undefined);
+      }
+      if (result.ambiguous.length) {
+        console.error(`call recovery left ambiguous calls open: ${result.ambiguous.join(", ")}`);
+      }
+    } else {
+      for (const call of open) {
+        if (this.callGoneFromPbx(call, listed) !== true) continue;
+        console.warn(`closing orphan call ${call.id}: no matching line channel in Asterisk`);
+        this.liveChannels.delete(call.id);
+        this.finishCall(call.id, call.disposition ?? "no_answer");
+      }
+    }
+    this.publish();
+  }
+
+  canHear(token: string | null, callUuid: string): boolean {
+    const user = this.userFromToken(token);
+    const callId = callIdFromUuid(callUuid);
+    if (!user || !callId) return false;
+    const call = this.db.select().from(calls).where(eq(calls.id, callId)).get();
+    if (!call || call.endedAt) return false;
+    if (user.role === "admin") return true;
+    return call.agentId === user.id || call.agentId === null;
+  }
+
+  private noteInbound(slotRaw: string | undefined, callerRaw: string | undefined): number | null {
+    const slot = Number(slotRaw);
+    if (!Number.isInteger(slot) || slot < 1 || slot > 10) return null;
+    const channel = this.board.find((item) => item.slot === slot);
+    if (!channel || channel.state !== "idle") return null;
+    const parsed = parseNumber(callerRaw || "");
+    const remote = parsed.kind === "invalid" ? (callerRaw ?? "") : parsed.stored;
+    const owner = this.db
+      .select()
+      .from(users)
+      .all()
+      .find((person) => person.role === "agent" && person.simSlot === slot);
+    const call = this.db
+      .insert(calls)
+      .values({
+        agentId: owner?.id ?? null,
+        direction: "inbound",
+        simSlot: slot,
+        simNumber: channel.e164,
+        remoteNumber: remote,
+        customerId: findCustomerByCaller(this.db.select().from(customers).all(), remote)?.id ?? null,
+        startedAt: new Date().toISOString(),
+        note: "",
+      })
+      .returning()
+      .get()!;
+    this.board = reduceBoard(this.board, {
+      type: "ringing",
+      slot,
+      remoteNumber: remote,
+      direction: "inbound",
+      callId: call.id,
+    });
+    this.publish();
+    return call.id;
+  }
+
+  private async answerInbound(user: UserRow, call: { id: number; direction: string; endedAt: string | null; simSlot: number | null; agentId: number | null }): Promise<void> {
+    if (call.direction !== "inbound" || call.endedAt) throw new HttpError(409, "invalid", "That call is not ringing.");
+    if (!this.ami || this.amiState !== "up") throw new HttpError(503, "asterisk_unavailable", "The PBX is not reachable. Start Asterisk and try again.");
+    const channel = this.liveChannels.get(call.id) || (await findInfinixChannel());
+    if (!channel) throw new HttpError(409, "invalid", "The phone is no longer ringing.");
+    await this.ami.action({
+      Action: "Redirect",
+      Channel: channel,
+      Context: "line-call",
+      Exten: audioExten(call.id),
+      Priority: "1",
+    });
+    if (call.simSlot) {
+      this.board = reduceBoard(this.board, {
+        type: "answered",
+        slot: call.simSlot,
+        agentName: user.displayName,
+        agentUsername: user.sipUsername,
+      });
+    }
+    if (!call.agentId) this.db.update(calls).set({ agentId: user.id }).where(eq(calls.id, call.id)).run();
+    this.publish();
+  }
+
+  private noteLineAnswered(): void {
+    const slot = this.board.find(
+      (channel) =>
+        channel.callId &&
+        (channel.state === "ringing" || channel.state === "busy") &&
+        channel.direction === "outbound",
+    );
+    if (!slot?.callId) return;
+    this.markCallAnswered(slot.callId);
+  }
+
+  private noteAgentAnswer(username: string | null): void {
+    if (!username || username === "infinix") return;
+    const agent = this.db.select().from(users).where(eq(users.sipUsername, username)).get();
+    const slot = this.board.find((channel) => channel.state === "ringing" && channel.callId);
+    if (!agent || !slot) return;
+    this.board = reduceBoard(this.board, {
+      type: "answered",
+      slot: slot.slot,
+      agentName: agent.displayName,
+      agentUsername: agent.sipUsername,
+    });
+    if (slot.callId) this.db.update(calls).set({ agentId: agent.id }).where(eq(calls.id, slot.callId)).run();
+    this.publish();
+  }
+
+  private async queueAddAll(): Promise<void> {
+    for (const agent of this.db.select().from(users).all()) {
+      if (agent.role !== "agent") continue;
+      await this.queueAdd(agent);
+    }
+  }
+
+  private async queueAdd(agent: UserRow): Promise<void> {
+    if (!this.ami || this.amiState !== "up") return;
+    await this.ami
+      .action({
+        Action: "QueueAdd",
+        Queue: "brand",
+        Interface: `PJSIP/${agent.sipUsername}`,
+        MemberName: agent.displayName,
+        Penalty: "0",
+      })
+      .catch(() => undefined);
+  }
+
+  private async reloadPjsip(): Promise<void> {
+    await asteriskCli("module reload res_pjsip.so");
+  }
+}
+
+function dialedNumbers(e164: string): string[] {
+  const parsed = parseNumber(e164);
+  if (parsed.kind !== "pakistani") return [];
+  return [...new Set([parsed.gateway, parsed.stored.replace(/\D/g, "")].filter((value) => /^\d{6,15}$/.test(value)))];
+}
+
+function publicCustomer(row: { id: number; name: string; mobile: string; city: string; orderRef: string; notes: string }) {
+  return { id: row.id, name: row.name, mobile: row.mobile, city: row.city, orderRef: row.orderRef, notes: row.notes };
+}
+
+function sipUser(value: string | undefined): string | null {
+  if (!value) return null;
+  const match = value.match(/PJSIP\/([A-Za-z0-9]+)/) || value.match(/^([A-Za-z0-9]+)$/);
+  return match?.[1] ?? null;
+}
+
+function asteriskCommand(command: string): { cmd: string; args: string[] } {
+  const onHost = process.env.ASTERISK_DOCKER === "0";
+  return onHost
+    ? { cmd: "sudo", args: ["asterisk", "-rx", command] }
+    : { cmd: "docker", args: ["exec", "agent-line-asterisk", "asterisk", "-rx", command] };
+}
+
+export async function asteriskCli(command: string): Promise<void> {
+  await asteriskText(command);
+}
+
+async function findInfinixChannel(): Promise<string | undefined> {
+  const listed = await asteriskText("core show channels concise");
+  for (const line of listed.split("\n")) {
+    const name = line.split("!")[0]?.trim();
+    if (name?.startsWith("PJSIP/infinix")) return name;
+  }
+  return undefined;
+}
+
+function asteriskText(command: string): Promise<string> {
+  const { cmd, args } = asteriskCommand(command);
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout: 8000 }, (error, stdout) => resolve(error ? "" : stdout));
+  });
+}
+
+const globalRuntime = globalThis as unknown as { agentLine?: Runtime };
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function asteriskQuery(command: string): Promise<string | null> {
+  const { cmd, args } = asteriskCommand(command);
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout: 8000 }, (error, stdout) => resolve(error ? null : stdout));
+  });
+}
+
+export function getRuntime(): Runtime {
+  const current = globalRuntime.agentLine;
+  if (!current || current.version !== 12) {
+    current?.ami?.stop();
+    stopCallAudio();
+    const next = new Runtime();
+    globalRuntime.agentLine = next;
+    return next;
+  }
+  return current;
+}
